@@ -1,6 +1,21 @@
+/**
+ * pipeline/build.ts
+ *
+ * Runs npm / pnpm / yarn install and build via child_process.spawn.
+ *
+ * Key design decisions (from the README):
+ * - Use spawn (not exec) to avoid buffering all output in memory.
+ * - Stream stdout/stderr line-by-line so Stage 7 can expose live logs.
+ * - Never set NODE_ENV=production during install – build tools like Vite
+ *   are devDependencies and would be skipped.
+ * - Kill the entire process group on timeout (Linux/macOS: negative PID).
+ */
+
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { PackageManager } from './detect.js';
+
+// ─── Types ───────────────────────────────────────────────────────────────────
 
 export interface RunCommandOptions {
   command: string;
@@ -15,6 +30,22 @@ export interface RunCommandResult {
   tailLines: string[];
 }
 
+// ─── Error class ─────────────────────────────────────────────────────────────
+
+export class BuildCommandError extends Error {
+  readonly exitCode: number;
+  readonly tailLines: string[];
+
+  constructor(message: string, exitCode: number, tailLines: string[]) {
+    super(message);
+    this.name = 'BuildCommandError';
+    this.exitCode = exitCode;
+    this.tailLines = tailLines;
+  }
+}
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+
 const MAX_TAIL_LINES = 50;
 const KILL_GRACE_MS = 5_000;
 
@@ -27,20 +58,19 @@ function resolveExecutable(command: string): string {
 
 function killProcessTree(pid: number, signal: NodeJS.Signals): void {
   try {
-    if (process.platform !== 'win32') {
-      // Negative PID signals the entire process group created via detached: true.
-      process.kill(-pid, signal);
-    } else {
-      process.kill(pid, signal);
-    }
+    // Negative PID kills the entire process group (Linux/macOS).
+    // On Windows we can only kill the root process.
+    process.kill(process.platform !== 'win32' ? -pid : pid, signal);
   } catch {
     // Process may have already exited.
   }
 }
 
+// ─── Core spawn wrapper ───────────────────────────────────────────────────────
+
 /**
- * Runs a command via child_process.spawn with streaming line output and process-tree timeout.
- * Never sets NODE_ENV=production so devDependencies required for building are installed.
+ * Runs a command via spawn, streams line output, and enforces a wall-clock timeout.
+ * Never sets NODE_ENV so devDependencies are always available during builds.
  */
 export async function spawnCommand({
   command,
@@ -50,16 +80,14 @@ export async function spawnCommand({
   onLog,
 }: RunCommandOptions): Promise<RunCommandResult> {
   const childEnv: NodeJS.ProcessEnv = { ...process.env };
-  delete childEnv.NODE_ENV;
+  delete childEnv['NODE_ENV'];
 
   const executable = resolveExecutable(command);
   const tailLines: string[] = [];
 
   const pushLine = (line: string, stream: 'stdout' | 'stderr') => {
     tailLines.push(line);
-    if (tailLines.length > MAX_TAIL_LINES) {
-      tailLines.shift();
-    }
+    if (tailLines.length > MAX_TAIL_LINES) tailLines.shift();
     onLog?.(line, stream);
   };
 
@@ -85,9 +113,7 @@ export async function spawnCommand({
       if (child.pid !== undefined) {
         killProcessTree(child.pid, 'SIGTERM');
         forceKillTimer = setTimeout(() => {
-          if (child.pid !== undefined) {
-            killProcessTree(child.pid, 'SIGKILL');
-          }
+          if (child.pid !== undefined) killProcessTree(child.pid, 'SIGKILL');
         }, KILL_GRACE_MS);
         forceKillTimer.unref();
       }
@@ -96,9 +122,7 @@ export async function spawnCommand({
 
     const cleanup = () => {
       clearTimeout(timeoutTimer);
-      if (forceKillTimer) {
-        clearTimeout(forceKillTimer);
-      }
+      if (forceKillTimer) clearTimeout(forceKillTimer);
       stdoutRl.close();
       stderrRl.close();
     };
@@ -120,23 +144,12 @@ export async function spawnCommand({
         return;
       }
 
-      const exitCode = code ?? (signal ? 1 : 0);
-      resolve({ exitCode, tailLines });
+      resolve({ exitCode: code ?? (signal ? 1 : 0), tailLines });
     });
   });
 }
 
-export class BuildCommandError extends Error {
-  readonly exitCode: number;
-  readonly tailLines: string[];
-
-  constructor(message: string, exitCode: number, tailLines: string[]) {
-    super(message);
-    this.name = 'BuildCommandError';
-    this.exitCode = exitCode;
-    this.tailLines = tailLines;
-  }
-}
+// ─── High-level install / build ──────────────────────────────────────────────
 
 export async function installDependencies(
   pm: PackageManager,

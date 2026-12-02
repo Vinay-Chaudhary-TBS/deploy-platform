@@ -1,56 +1,45 @@
-export type ValidationErrorCode = 'invalid_repo_url' | 'invalid_branch';
+// ─── Validation helpers ──────────────────────────────────────────────────────
 
 export class ValidationError extends Error {
-  readonly statusCode = 400;
-  readonly code: ValidationErrorCode;
-
-  constructor(code: ValidationErrorCode, message: string) {
+  readonly code: string;
+  constructor(code: string, message: string) {
     super(message);
     this.name = 'ValidationError';
     this.code = code;
   }
 }
 
-const GITHUB_OWNER_REGEX = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/;
-const GITHUB_REPO_REGEX = /^[a-zA-Z0-9._-]+$/;
-const BRANCH_REGEX = /^[a-zA-Z0-9_][a-zA-Z0-9._/-]{0,254}$/;
+// GitHub owner: 1-39 alphanumeric chars or hyphens, no leading/trailing hyphen
+const GITHUB_OWNER_REGEX = /^(?!-)(?!.*--)[a-zA-Z0-9-]{1,39}(?<!-)$/;
+// GitHub repo: 1-100 chars: alphanumeric, hyphens, underscores, dots
+const GITHUB_REPO_REGEX = /^[a-zA-Z0-9._-]{1,100}$/;
+// Branch: letters, digits, -, _, /, .  — no leading dash
+const BRANCH_REGEX = /^[a-zA-Z0-9_/.][a-zA-Z0-9_/.-]*$/;
 
 /**
- * Validates that repoUrl is strictly an HTTPS GitHub repository URL:
- * https://github.com/<owner>/<repo>[.git]
+ * Validates and normalises a GitHub HTTPS repo URL.
+ * Returns the canonical form `https://github.com/<owner>/<repo>` (no .git suffix).
  */
 export function validateRepoUrl(rawUrl: unknown): string {
-  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
-    throw new ValidationError(
-      'invalid_repo_url',
-      'repoUrl is required and must be a GitHub HTTPS URL',
-    );
+  if (!rawUrl || typeof rawUrl !== 'string') {
+    throw new ValidationError('invalid_repo_url', 'repoUrl is required and must be a string');
   }
 
-  const trimmed = rawUrl.trim();
-  let parsed: URL;
+  let url: URL;
   try {
-    parsed = new URL(trimmed);
+    url = new URL(rawUrl.trim());
   } catch {
-    throw new ValidationError('invalid_repo_url', 'repoUrl must be a valid GitHub HTTPS URL');
+    throw new ValidationError('invalid_repo_url', 'repoUrl is not a valid URL');
   }
 
-  if (
-    parsed.protocol !== 'https:' ||
-    parsed.hostname.toLowerCase() !== 'github.com' ||
-    parsed.username !== '' ||
-    parsed.password !== '' ||
-    parsed.port !== '' ||
-    parsed.search !== '' ||
-    parsed.hash !== ''
-  ) {
+  if (url.protocol !== 'https:' || url.hostname !== 'github.com') {
     throw new ValidationError(
       'invalid_repo_url',
-      'Only https://github.com/<owner>/<repo> URLs are supported',
+      'repoUrl must be an HTTPS GitHub URL (https://github.com/<owner>/<repo>)',
     );
   }
 
-  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  const cleanPath = url.pathname.replace(/^\/+|\/+$/g, '');
   const segments = cleanPath.split('/').filter(Boolean);
   if (segments.length !== 2) {
     throw new ValidationError(
@@ -66,14 +55,7 @@ export function validateRepoUrl(rawUrl: unknown): string {
   if (!GITHUB_OWNER_REGEX.test(owner)) {
     throw new ValidationError('invalid_repo_url', 'Invalid GitHub repository owner');
   }
-
-  if (
-    !repo ||
-    repo === '.' ||
-    repo === '..' ||
-    repo.startsWith('-') ||
-    !GITHUB_REPO_REGEX.test(repo)
-  ) {
+  if (!repo || repo === '.' || repo === '..' || repo.startsWith('-') || !GITHUB_REPO_REGEX.test(repo)) {
     throw new ValidationError('invalid_repo_url', 'Invalid GitHub repository name');
   }
 
@@ -81,12 +63,11 @@ export function validateRepoUrl(rawUrl: unknown): string {
 }
 
 /**
- * Validates an optional git branch name to prevent argument injection and invalid refs.
+ * Validates an optional git branch name.
+ * Returns the branch string, or `undefined` when no branch was supplied.
  */
 export function validateBranch(rawBranch: unknown): string | undefined {
-  if (rawBranch === undefined) {
-    return undefined;
-  }
+  if (rawBranch === undefined) return undefined;
 
   if (typeof rawBranch !== 'string') {
     throw new ValidationError('invalid_branch', 'branch must be a string');
